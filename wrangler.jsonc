@@ -11,12 +11,15 @@
     {
       "binding": "DB",
       "database_name": "pnt-env-db",
-      "database_id": "REPLACE_WITH_D1_DATABASE_ID"
+      "database_id": "a3ed939d-f677-49b4-8f63-60c3910209ca"
     }
   ],
-  "triggers": {
-    "crons": ["*/10 * * * *"]
-  },
+  "services": [
+    {
+      "binding": "SENSOR_SERVICE",
+      "service": "wifi"
+    }
+  ],
   "vars": {
     "LOCATION_NAME": "PNT · THD",
     "DEFAULT_UNIT": "C",

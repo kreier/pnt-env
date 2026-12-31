@@ -298,10 +298,77 @@ async function fetchRecentRows(env, hours) {
 }
 
 /**
- * Fetch current sensor reading from env.SENSOR_API_URL and upsert into D1
- * at the current 10-minute bucket.
+ * Compute how many hours of history to request from a history-capable sensor API.
+ * - Empty DB -> 720h (30 days max supported by OpenAPI spec)
+ * - Existing DB -> gap since latestTs + 1h overlap, clamped to [2, 720]
  */
-export async function collectAndStore(env, nowSec = Math.floor(Date.now() / 1000)) {
+export function computeBackfillHours(latestTs, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!Number.isFinite(latestTs) || latestTs <= 0) return MAX_HISTORY_HOURS;
+  const gapSec = Math.max(0, nowSec - latestTs);
+  const hours = Math.ceil(gapSec / 3600) + 1;
+  return Math.max(2, Math.min(MAX_HISTORY_HOURS, hours));
+}
+
+/**
+ * Parse a history API response (e.g. { readings: [{ timestamp, temp_c, humidity }] })
+ * into normalized 10-minute integer rows. Returns null if payload is not a batch.
+ */
+export function parseSensorBatch(payload, tempPath, humPath) {
+  if (!Array.isArray(payload?.readings)) return null;
+  const byTs = new Map();
+
+  for (const item of payload.readings) {
+    if (!item || typeof item !== "object") continue;
+    const rawTs =
+      toFiniteNumber(item.timestamp) ??
+      toFiniteNumber(item.ts) ??
+      (typeof item.iso === "string" ? Math.floor(Date.parse(item.iso) / 1000) : undefined);
+    if (!Number.isFinite(rawTs) || rawTs <= 0) continue;
+
+    let parsed;
+    try {
+      parsed = parseSensorPayload(item, tempPath, humPath);
+    } catch {
+      continue;
+    }
+
+    if (parsed.tempC < -60 || parsed.tempC > 90) continue;
+    if (parsed.humPct < 0 || parsed.humPct > 100) continue;
+
+    const ts = bucketTimestamp(rawTs);
+    byTs.set(ts, {
+      ts,
+      temp_c10: toDeciInt(parsed.tempC),
+      hum_p10: toDeciInt(parsed.humPct),
+    });
+  }
+
+  return Array.from(byTs.values()).sort((a, b) => a.ts - b.ts);
+}
+
+/**
+ * Build the request URL for fetching history from a configured sensor API URL.
+ * If the URL looks like a history endpoint (not ending in /latest), attaches ?hours=N.
+ */
+export function buildFetchUrl(baseUrl, hours) {
+  const url = new URL(baseUrl);
+  const isLatest = /\/latest\/?$/i.test(url.pathname);
+  if (!isLatest && Number.isFinite(hours) && hours > 0) {
+    url.searchParams.delete("days");
+    url.searchParams.set("hours", String(Math.max(1, Math.min(MAX_HISTORY_HOURS, Math.floor(hours)))));
+  }
+  return url.toString();
+}
+
+/**
+ * Fetch current or historical sensor readings from env.SENSOR_API_URL and
+ * upsert into D1 at 10-minute buckets. Automatically backfills missing gaps.
+ */
+export async function collectAndStore(
+  env,
+  nowSec = Math.floor(Date.now() / 1000),
+  overrideHours = undefined
+) {
   if (!env.SENSOR_API_URL) {
     return {
       ok: false,
@@ -310,17 +377,69 @@ export async function collectAndStore(env, nowSec = Math.floor(Date.now() / 1000
     };
   }
 
+  let latestTs = null;
+  if (env.DB) {
+    const row = await env.DB.prepare("SELECT MAX(ts) AS latest_ts FROM readings").first();
+    latestTs = row?.latest_ts ?? null;
+  }
+
+  const hoursToFetch =
+    Number.isFinite(overrideHours) && overrideHours > 0
+      ? Math.max(1, Math.min(MAX_HISTORY_HOURS, Math.floor(overrideHours)))
+      : computeBackfillHours(latestTs, nowSec);
+
+  const targetUrl = buildFetchUrl(env.SENSOR_API_URL, hoursToFetch);
   const headers = { Accept: "application/json" };
   if (env.SENSOR_API_KEY) {
     headers.Authorization = `Bearer ${env.SENSOR_API_KEY}`;
   }
 
-  const res = await fetch(env.SENSOR_API_URL, { headers });
+  const useServiceBinding =
+    env.SENSOR_SERVICE &&
+    new URL(targetUrl).hostname === "wifi.kreier.workers.dev";
+  const res = useServiceBinding
+    ? await env.SENSOR_SERVICE.fetch(targetUrl, { headers })
+    : await fetch(targetUrl, { headers });
   if (!res.ok) {
     throw new Error(`Upstream API returned HTTP ${res.status}`);
   }
 
   const payload = await res.json();
+  const upsertSql = `INSERT INTO readings (ts, temp_c10, hum_p10, source)
+     VALUES (?, ?, ?, 'api')
+     ON CONFLICT(ts) DO UPDATE SET
+       temp_c10 = excluded.temp_c10,
+       hum_p10  = excluded.hum_p10,
+       source   = 'api'`;
+
+  const batchRows = parseSensorBatch(
+    payload,
+    env.SENSOR_JSON_TEMP_PATH,
+    env.SENSOR_JSON_HUM_PATH
+  );
+
+  if (batchRows) {
+    const CHUNK = 100;
+    for (let i = 0; i < batchRows.length; i += CHUNK) {
+      const slice = batchRows.slice(i, i + CHUNK);
+      const stmts = slice.map((r) =>
+        env.DB.prepare(upsertSql).bind(r.ts, r.temp_c10, r.hum_p10)
+      );
+      await env.DB.batch(stmts);
+    }
+
+    const last = batchRows[batchRows.length - 1] || null;
+    return {
+      ok: true,
+      mode: "batch",
+      hours_requested: hoursToFetch,
+      stored_count: batchRows.length,
+      latest_ts: last?.ts ?? null,
+      temp_c: last ? fromDeciInt(last.temp_c10) : null,
+      hum_pct: last ? fromDeciInt(last.hum_p10) : null,
+    };
+  }
+
   const { tempC, humPct } = parseSensorPayload(
     payload,
     env.SENSOR_JSON_TEMP_PATH,
@@ -338,19 +457,11 @@ export async function collectAndStore(env, nowSec = Math.floor(Date.now() / 1000
   const temp_c10 = toDeciInt(tempC);
   const hum_p10 = toDeciInt(humPct);
 
-  await env.DB.prepare(
-    `INSERT INTO readings (ts, temp_c10, hum_p10, source)
-     VALUES (?, ?, ?, 'api')
-     ON CONFLICT(ts) DO UPDATE SET
-       temp_c10 = excluded.temp_c10,
-       hum_p10  = excluded.hum_p10,
-       source   = 'api'`
-  )
-    .bind(ts, temp_c10, hum_p10)
-    .run();
+  await env.DB.prepare(upsertSql).bind(ts, temp_c10, hum_p10).run();
 
   return {
     ok: true,
+    mode: "single",
     ts,
     temp_c: fromDeciInt(temp_c10),
     hum_pct: fromDeciInt(hum_p10),
@@ -359,8 +470,20 @@ export async function collectAndStore(env, nowSec = Math.floor(Date.now() / 1000
   };
 }
 
+async function maybeSync(env, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!env.SENSOR_API_URL || !env.DB) return null;
+  const row = await env.DB.prepare("SELECT MAX(ts) AS latest_ts FROM readings").first();
+  const latestTs = row?.latest_ts ?? null;
+  const bucketNow = bucketTimestamp(nowSec);
+  // Already have the current 10-minute bucket (or newer)
+  if (latestTs !== null && latestTs >= bucketNow) {
+    return { skipped: true, reason: "up-to-date" };
+  }
+  return collectAndStore(env, nowSec);
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const { pathname } = url;
 
@@ -397,7 +520,13 @@ export default {
       }
 
       if (pathname === "/api/latest" && request.method === "GET") {
-        const { rows, demo } = await fetchRecentRows(env, 24);
+        let { rows, demo } = await fetchRecentRows(env, 24);
+        if (demo && env.SENSOR_API_URL) {
+          await maybeSync(env).catch(() => {});
+          ({ rows, demo } = await fetchRecentRows(env, 24));
+        } else if (ctx?.waitUntil && env.SENSOR_API_URL) {
+          ctx.waitUntil(maybeSync(env).catch((err) => console.error("Background sync failed:", err)));
+        }
         const summary = computeSummary(rows);
         return jsonResponse(
           {
@@ -426,7 +555,13 @@ export default {
         }
         hours = Math.max(1, Math.min(MAX_HISTORY_HOURS, Math.floor(hours)));
 
-        const { rows, demo } = await fetchRecentRows(env, hours);
+        let { rows, demo } = await fetchRecentRows(env, hours);
+        if (demo && env.SENSOR_API_URL) {
+          await maybeSync(env).catch(() => {});
+          ({ rows, demo } = await fetchRecentRows(env, hours));
+        } else if (ctx?.waitUntil && env.SENSOR_API_URL) {
+          ctx.waitUntil(maybeSync(env).catch((err) => console.error("Background sync failed:", err)));
+        }
         const summary = computeSummary(rows);
         const sampled = downsampleRows(rows, MAX_POINTS_RETURNED);
 
@@ -454,7 +589,13 @@ export default {
             return jsonResponse({ error: "Unauthorized" }, 401);
           }
         }
-        const result = await collectAndStore(env);
+        const hoursParam = url.searchParams.get("hours");
+        const overrideHours = hoursParam ? Number(hoursParam) : undefined;
+        const result = await collectAndStore(
+          env,
+          Math.floor(Date.now() / 1000),
+          overrideHours
+        );
         return jsonResponse(result, result.ok ? 200 : 400);
       }
 
