@@ -1,0 +1,18 @@
+{
+  "name": "pnt-env",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Environmental sensor dashboard and Cloudflare Worker collector for PNT in THD",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:init:local": "wrangler d1 execute pnt-env-db --local --file=./schema.sql",
+    "db:init:remote": "wrangler d1 execute pnt-env-db --remote --file=./schema.sql",
+    "db:query:remote": "wrangler d1 execute pnt-env-db --remote --command \"SELECT datetime(ts, 'unixepoch') AS utc_time, temp_c10 / 10.0 AS temp_c, hum_p10 / 10.0 AS hum_pct, source FROM readings ORDER BY ts DESC LIMIT 20;\"",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "wrangler": "^4"
+  }
+}

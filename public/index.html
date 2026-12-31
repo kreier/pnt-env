@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f172a" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#f4f6f8" media="(prefers-color-scheme: light)" />
+  <meta name="description" content="Environmental sensor readings — temperature and humidity at PNT in THD" />
+  <title>PNT · Environment</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230ea5e9'/%3E%3Cpath d='M16 7v11.5a3.5 3.5 0 1 0 3 0V7a1.5 1.5 0 0 0-3 0z' fill='%23fff'/%3E%3C/svg%3E" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <h1 id="location-name">PNT · THD</h1>
+        <p class="subtitle">
+          <span id="status-pill" class="pill pill-muted">Loading…</span>
+          <span id="updated-time" class="updated-time"></span>
+        </p>
+      </div>
+      <div class="actions">
+        <button id="refresh-btn" class="icon-btn" type="button" title="Refresh data" aria-label="Refresh data">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+            <polyline points="21 3 21 9 15 9" />
+          </svg>
+        </button>
+        <button id="theme-btn" class="icon-btn" type="button" title="Toggle theme" aria-label="Toggle theme">
+          <svg id="theme-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="banner" class="banner hidden" role="status"></div>
+
+    <main class="grid">
+      <!-- Primary mobile-first sensor cards -->
+      <section class="card metric-card temp-card" aria-labelledby="temp-label">
+        <div class="card-head">
+          <span id="temp-label" class="metric-label">Temperature</span>
+          <span id="temp-trend" class="trend trend-flat">—</span>
+        </div>
+        <div class="metric-value">
+          <span id="temp-value">--.-</span><span class="unit">°C</span>
+        </div>
+        <div class="range-wrap">
+          <div class="range-bar">
+            <div class="range-fill temp-fill" id="temp-range-marker"></div>
+          </div>
+          <div class="range-labels">
+            <span>L <strong id="temp-min">--.-°</strong> <em id="temp-min-ts"></em></span>
+            <span>24h</span>
+            <span>H <strong id="temp-max">--.-°</strong> <em id="temp-max-ts"></em></span>
+          </div>
+        </div>
+      </section>
+
+      <section class="card metric-card hum-card" aria-labelledby="hum-label">
+        <div class="card-head">
+          <span id="hum-label" class="metric-label">Humidity</span>
+          <span id="hum-trend" class="trend trend-flat">—</span>
+        </div>
+        <div class="metric-value">
+          <span id="hum-value">--.-</span><span class="unit">%</span>
+        </div>
+        <div class="range-wrap">
+          <div class="range-bar">
+            <div class="range-fill hum-fill" id="hum-range-marker"></div>
+          </div>
+          <div class="range-labels">
+            <span>L <strong id="hum-min">--.-%</strong> <em id="hum-min-ts"></em></span>
+            <span>24h</span>
+            <span>H <strong id="hum-max">--.-%</strong> <em id="hum-max-ts"></em></span>
+          </div>
+        </div>
+      </section>
+
+      <!-- History chart -->
+      <section class="card chart-card" aria-labelledby="chart-title">
+        <div class="chart-head">
+          <h2 id="chart-title">History</h2>
+          <div class="segmented" role="group" aria-label="Time range">
+            <button type="button" class="seg-btn active" data-range="24h">24h</button>
+            <button type="button" class="seg-btn" data-range="7d">7d</button>
+            <button type="button" class="seg-btn" data-range="30d">30d</button>
+          </div>
+        </div>
+
+        <div class="chart-metric-tabs" role="group" aria-label="Metric">
+          <button type="button" class="tab-btn active" data-metric="temp">Temperature</button>
+          <button type="button" class="tab-btn" data-metric="hum">Humidity</button>
+          <button type="button" class="tab-btn" data-metric="both">Both</button>
+        </div>
+
+        <div class="chart-tooltip" id="chart-tooltip">
+          Touch or hover chart to inspect readings
+        </div>
+
+        <div class="chart-stage" id="chart-stage">
+          <svg id="history-chart" viewBox="0 0 640 220" preserveAspectRatio="none" role="img" aria-label="Temperature and humidity history chart"></svg>
+          <div class="chart-axis-y" id="chart-axis-y"></div>
+          <div class="chart-axis-x" id="chart-axis-x"></div>
+        </div>
+      </section>
+
+      <!-- Extra details shown cleanly below on mobile, side-by-side on desktop -->
+      <section class="card detail-card desktop-detail" aria-labelledby="details-title">
+        <h2 id="details-title">24h Details</h2>
+        <dl class="kv-list">
+          <div>
+            <dt>Avg Temperature</dt>
+            <dd id="temp-avg">--.- °C</dd>
+          </div>
+          <div>
+            <dt>Avg Humidity</dt>
+            <dd id="hum-avg">--.- %</dd>
+          </div>
+          <div>
+            <dt>Dew Point</dt>
+            <dd id="dew-point">--.- °C</dd>
+          </div>
+          <div>
+            <dt>Feels Like</dt>
+            <dd id="feels-like">--.- °C</dd>
+          </div>
+          <div>
+            <dt>Samples (24h)</dt>
+            <dd id="sample-count">--</dd>
+          </div>
+          <div>
+            <dt>Timezone</dt>
+            <dd id="display-tz">UTC+7</dd>
+          </div>
+        </dl>
+      </section>
+
+      <section class="card detail-card desktop-detail" aria-labelledby="system-title">
+        <h2 id="system-title">Collector &amp; Storage</h2>
+        <dl class="kv-list">
+          <div>
+            <dt>API Endpoint</dt>
+            <dd id="cfg-api-status">Checking…</dd>
+          </div>
+          <div>
+            <dt>Database</dt>
+            <dd id="cfg-db-status">Cloudflare D1</dd>
+          </div>
+          <div>
+            <dt>Stored Rows</dt>
+            <dd id="cfg-row-count">--</dd>
+          </div>
+          <div>
+            <dt>Interval</dt>
+            <dd>10 min</dd>
+          </div>
+          <div>
+            <dt>Precision</dt>
+            <dd>Integer × 10 (0.1)</dd>
+          </div>
+          <div>
+            <dt>Backend</dt>
+            <dd><a id="api-source-link" href="https://pnt.kreier.workers.dev" target="_blank" rel="noopener">pnt.kreier.workers.dev</a></dd>
+          </div>
+        </dl>
+        <p class="hint">
+          Configure <code>SENSOR_API_URL</code> as a Cloudflare Worker secret (<code>wrangler secret put SENSOR_API_URL</code>) to start recording live readings.
+        </p>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span>PNT Environmental Sensors</span>
+      <span>·</span>
+      <a href="https://github.com/kreier/pnt-env" target="_blank" rel="noopener">GitHub</a>
+    </footer>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
